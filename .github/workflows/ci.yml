@@ -5,16 +5,22 @@ on:
     branches: [main]
 jobs:
   test:
-    # Xcode 27, the toolchain the code is written against.
-    runs-on: xcode-27
+    # macOS is juicebox's (AttilaTheFun/juicebox: Apple's userland and Xcode 27), in the job's own container on our
+    # runners: never for a fork's pull request.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, ci]
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - run: juicebox-ci up
       # Warnings are errors, here rather than in Package.swift: a host that
       # embeds the library chooses its own flags.
       - name: Build
-        run: swift build -Xswiftc -warnings-as-errors
+        run: juicebox-ci run --timeout 900 -- swift build -Xswiftc -warnings-as-errors
       - name: Test
-        run: swift test -Xswiftc -warnings-as-errors
+        run: juicebox-ci run --timeout 600 -- swift test -Xswiftc -warnings-as-errors
+      - if: always()
+        run: juicebox-ci down || true
 
   linux:
     # Linux on arm64, as a Visor session's container is: Swift's own image.
