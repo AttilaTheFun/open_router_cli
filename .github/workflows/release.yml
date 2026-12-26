@@ -1,0 +1,92 @@
+# OpenRouter CLI's release job, by hand: the tests on Linux and, in juicebox, on macOS; their results the
+# release's proof, compared with the release before's; then, on main alone, a draft release with both, which the owner
+# publishes in Shireworks. From another branch it's a trial: everything but the draft. Publishing starts no job.
+# One pre-merge, one post-merge and one release job per repository, each on Nimbus' one CI image (`[self-hosted, ci]`:
+# Linux, and macOS in juicebox); none on GitHub's runners.
+# Warnings are errors, here rather than in Package.swift: a host that embeds the library chooses its own flags.
+# It signs nothing and fetches no secret: the draft is made with the job's own token.
+name: release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The version to propose (N.N.N)"
+        required: true
+# One at a time, none cancelled.
+concurrency:
+  group: release
+  cancel-in-progress: false
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  # tests-proof, proof-diff and release, by tag (AttilaTheFun/build_tools), and the tag's commit, checked after the clone.
+  BUILD_TOOLS_VERSION: v0.15.0
+  BUILD_TOOLS_COMMIT: e0725657c5313c3da7d64e132813a38253252660
+jobs:
+  release:
+    runs-on: [self-hosted, ci]
+    timeout-minutes: 90
+    permissions:
+      # The draft and its assets.
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      # Its tags too, for the notes. No token kept in .git, which the tests and macOS see.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with: { fetch-depth: 0, persist-credentials: false }
+      - name: The version
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::the version is N.N.N"; exit 1; }
+          # The rest is for a proposal: a trial, from another branch, drafts nothing.
+          [ "$GITHUB_REF" = refs/heads/main ] || exit 0
+          ! git rev-parse -q --verify "refs/tags/v$VERSION" > /dev/null || { echo "::error::v$VERSION exists"; exit 1; }
+          said="$(sed -n 's/^let version = "\(.*\)"$/\1/p' Sources/openrouter/main.swift)"
+          [ "$said" = "$VERSION" ] || { echo "::error::openrouter says it is \"$said\", not $VERSION: set main.swift's version first"; exit 1; }
+      - name: Linux
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          swift build --build-tests -Xswiftc -warnings-as-errors
+          swift test --skip-build -Xswiftc -warnings-as-errors 2>&1 | tee "$RUNNER_TEMP/logs/linux.log"
+      - name: macOS (juicebox)
+        run: |
+          juicebox-ci up
+          juicebox-ci run --timeout 900 -- swift build --build-tests -Xswiftc -warnings-as-errors
+          juicebox-ci run --timeout 900 -- swift test --skip-build -Xswiftc -warnings-as-errors 2>&1 | tee "$RUNNER_TEMP/logs/macos.log"
+      - if: always()
+        run: juicebox-ci down || true
+      - name: The shared tools
+        run: |
+          tools="$RUNNER_TEMP/build_tools"
+          git clone --quiet --depth 1 --branch "$BUILD_TOOLS_VERSION" https://github.com/AttilaTheFun/build_tools.git "$tools"
+          [ "$(git -C "$tools" rev-parse HEAD)" = "$BUILD_TOOLS_COMMIT" ] || { echo "::error::build_tools $BUILD_TOOLS_VERSION isn't $BUILD_TOOLS_COMMIT"; exit 1; }
+          for product in tests-proof proof-diff release; do swift build -c release --package-path "$tools" --product "$product"; done
+          swift build -c release --package-path "$tools" --show-bin-path >> "$GITHUB_PATH"
+      - name: The proof
+        env:
+          # proof-diff reads the release before's proof.zip.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/files"
+          tests-proof --out "$RUNNER_TEMP/proof" --zip "$RUNNER_TEMP/files/proof.zip" --app open_router_cli --version "$VERSION" \
+            "linux=Linux (Swift 6.4.2)=$RUNNER_TEMP/logs/linux.log" "macos=macOS 27 (juicebox)=$RUNNER_TEMP/logs/macos.log"
+          proof-diff make "$RUNNER_TEMP/files/proof.zip" --out "$RUNNER_TEMP/files/proof-diff.json"
+      # The notes: each commit's title since the release before, for someone to edit, then where it was proposed from.
+      - name: The notes
+        run: |
+          before="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)"
+          git log --no-merges --format='- %s' ${before:+"$before..HEAD"} > "$RUNNER_TEMP/notes.md"
+          printf '\nProposed from %s by run %s. Its proof (proof.zip) is its tests on Linux and macOS, compared with the release before (proof-diff.json).\n' \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" >> "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+      # A release is only ever of main.
+      - name: The draft
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release draft "$VERSION" --kind release --notes "$RUNNER_TEMP/notes.md" --app "OpenRouter CLI" --commit "$GITHUB_SHA"
+          release attach "v$VERSION" "$RUNNER_TEMP/files"

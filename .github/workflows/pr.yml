@@ -1,0 +1,33 @@
+# OpenRouter CLI's pre-merge job, the required check: its tests on Linux and, in juicebox, on macOS.
+# One pre-merge, one post-merge and one release job per repository, each on Nimbus' one CI image (`[self-hosted, ci]`:
+# Linux, and macOS in juicebox); none on GitHub's runners.
+# Warnings are errors, here rather than in Package.swift: a host that embeds the library chooses its own flags.
+# A fork's pull request runs nothing: it reaches no Nimbus runner. Its skipped check counts as passed, so nobody merges a
+# fork's pull request directly: a maintainer reads it and pushes it to a branch here, which runs `pr`.
+name: pr
+on:
+  pull_request:
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  pr:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, ci]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - name: Linux
+        run: swift build --build-tests -Xswiftc -warnings-as-errors && swift test --skip-build -Xswiftc -warnings-as-errors
+      - name: macOS (juicebox)
+        run: |
+          juicebox-ci up
+          juicebox-ci run --timeout 900 -- swift build --build-tests -Xswiftc -warnings-as-errors
+          juicebox-ci run --timeout 900 -- swift test --skip-build -Xswiftc -warnings-as-errors
+      - if: always()
+        run: juicebox-ci down || true
